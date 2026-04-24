@@ -134,3 +134,120 @@ func TestNumberJump(t *testing.T) {
 		t.Errorf("expected catCursor=2 (index for '3'), got %d", m2.catCursor)
 	}
 }
+
+func TestFilteredComments(t *testing.T) {
+	m := model{comments: []Comment{
+		{InsertUser: User{Name: "eek"}, Body: "<p>First reply</p>"},
+		{InsertUser: User{Name: "TheScreamingEagles"}, Body: "<p>Massive wave</p>"},
+		{InsertUser: User{Name: "tlg86"}, Body: "<p>https://x.com/foo</p>"},
+	}}
+
+	t.Run("no filter returns all with indices", func(t *testing.T) {
+		out := m.filteredComments()
+		if len(out) != 3 {
+			t.Fatalf("want 3 slots, got %d", len(out))
+		}
+		if out[1].origIdx != 1 {
+			t.Errorf("origIdx not preserved: %+v", out)
+		}
+	})
+
+	t.Run("filter matches username", func(t *testing.T) {
+		m.filter = "eagles"
+		out := m.filteredComments()
+		if len(out) != 1 || out[0].comment.InsertUser.Name != "TheScreamingEagles" {
+			t.Errorf("bad match: %+v", out)
+		}
+	})
+
+	t.Run("filter matches body text after tag strip", func(t *testing.T) {
+		m.filter = "massive"
+		out := m.filteredComments()
+		if len(out) != 1 {
+			t.Errorf("want 1 body match, got %d", len(out))
+		}
+	})
+}
+
+func TestCountPrefixAccumulates(t *testing.T) {
+	m := model{mode: modeThread}
+	for _, r := range "123" {
+		msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
+		next, _ := m.handleKey(msg)
+		m = next.(model)
+	}
+	if m.pendingCount != "123" {
+		t.Errorf("expected pendingCount '123', got %q", m.pendingCount)
+	}
+}
+
+func TestCountPrefixOnlyInThreadMode(t *testing.T) {
+	m := model{mode: modeCategories, categories: []Category{{Name: "A"}, {Name: "B"}, {Name: "C"}}}
+	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}}
+	next, _ := m.handleKey(msg)
+	m2 := next.(model)
+	if m2.pendingCount != "" {
+		t.Errorf("expected no pendingCount in categories mode, got %q", m2.pendingCount)
+	}
+	if m2.catCursor != 1 {
+		t.Errorf("expected direct-jump cursor=1, got %d", m2.catCursor)
+	}
+}
+
+func TestJumpToCommentPosResolvesOnPage(t *testing.T) {
+	// 491 total comments; page 1 holds newest 30 (indices 0..29 =
+	// positions 491..462). Jumping to #491 should land on row 1.
+	d := Discussion{CountComments: 491}
+	comments := make([]Comment, 30)
+	m := model{
+		mode:              modeThread,
+		currentDiscussion: &d,
+		comments:          comments,
+	}
+	m2 := m.jumpToCommentPos(491)
+	if m2.threadCursor != 1 {
+		t.Errorf("expected threadCursor=1 for #491, got %d", m2.threadCursor)
+	}
+	m3 := m.jumpToCommentPos(462)
+	if m3.threadCursor != 30 {
+		t.Errorf("expected threadCursor=30 for #462, got %d", m3.threadCursor)
+	}
+}
+
+func TestJumpToCommentPosOffPage(t *testing.T) {
+	d := Discussion{CountComments: 491}
+	comments := make([]Comment, 30)
+	m := model{
+		mode:              modeThread,
+		currentDiscussion: &d,
+		comments:          comments,
+	}
+	m2 := m.jumpToCommentPos(123)
+	if m2.threadCursor != 0 {
+		t.Errorf("expected threadCursor untouched when off-page, got %d", m2.threadCursor)
+	}
+	if !strings.Contains(m2.status, "not on this page") {
+		t.Errorf("expected helpful status, got %q", m2.status)
+	}
+}
+
+func TestCountPrefixConsumedByG(t *testing.T) {
+	d := Discussion{CountComments: 491}
+	comments := make([]Comment, 30)
+	m := model{
+		mode:              modeThread,
+		currentDiscussion: &d,
+		comments:          comments,
+		pendingCount:      "491",
+	}
+	// Press 'G' with a count of 491 → should jump and clear pendingCount.
+	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}}
+	next, _ := m.handleKey(msg)
+	m2 := next.(model)
+	if m2.pendingCount != "" {
+		t.Errorf("expected pendingCount cleared, got %q", m2.pendingCount)
+	}
+	if m2.threadCursor != 1 {
+		t.Errorf("expected cursor on #491 (row 1), got %d", m2.threadCursor)
+	}
+}

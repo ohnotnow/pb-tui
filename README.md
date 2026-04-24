@@ -61,6 +61,8 @@ Bindings match fzf's `preview-*` defaults so they match the muscle memory.
 |------|------|
 | Discussions | `n` / `p` — next / previous page |
 | Thread | `r` — reply (stub until Phase 2) |
+| Thread | `NG` — vim-style: type a number then `G` to jump to comment `#N` (e.g. `491G`) |
+| Thread | `/` — search comments by author or body text |
 
 ### Filter mode (after `/`)
 

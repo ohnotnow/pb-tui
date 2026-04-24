@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,6 +53,9 @@ type model struct {
 	// filter
 	filtering bool
 	filter    string
+
+	// vim-style count prefix (thread mode only)
+	pendingCount string
 
 	loading bool
 	status  string
@@ -197,6 +201,13 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.keyFilter(msg, key)
 	}
 
+	// Vim-style count prefix — thread view only. Digits accumulate until a
+	// command key consumes them (currently g/G).
+	if m.mode == modeThread && len(key) == 1 && key[0] >= '0' && key[0] <= '9' {
+		m.pendingCount += key
+		return m, nil
+	}
+
 	switch key {
 	case "ctrl+c", "q":
 		return m, tea.Quit
@@ -245,6 +256,7 @@ func (m model) keyFilter(msg tea.KeyMsg, key string) (tea.Model, tea.Cmd) {
 		m.filter = ""
 		m.catCursor = 0
 		m.discCursor = 0
+		m.threadCursor = 0
 	case "enter":
 		m.filtering = false
 	case "backspace":
@@ -256,6 +268,15 @@ func (m model) keyFilter(msg tea.KeyMsg, key string) (tea.Model, tea.Cmd) {
 			m.filter += string(msg.Runes)
 			m.catCursor = 0
 			m.discCursor = 0
+			// In thread mode, put the cursor on the first filtered comment
+			// (if any) so the user lands on their match.
+			if m.mode == modeThread {
+				if len(m.filteredComments()) > 0 {
+					m.threadCursor = 1
+				} else {
+					m.threadCursor = 0
+				}
+			}
 		}
 	}
 	m.refreshPreview()
@@ -392,10 +413,26 @@ func (m model) keyDiscussions(key string) (tea.Model, tea.Cmd) {
 }
 
 func (m model) keyThread(key string) (tea.Model, tea.Cmd) {
-	// Rows in thread list: 0 = OP, 1..N = comments.
-	total := 1 + len(m.comments)
+	// Read and clear any pending vim-style count prefix.
+	count, _ := strconv.Atoi(m.pendingCount)
+	m.pendingCount = ""
+
+	// Rows in thread list: 0 = OP, 1..N = filteredComments.
+	filtered := m.filteredComments()
+	total := 1 + len(filtered)
+
 	switch key {
+	case "/":
+		m.filtering = true
+		m.filter = ""
+		return m, nil
 	case "esc", "h", "left":
+		if m.filter != "" {
+			m.filter = ""
+			m.threadCursor = 0
+			m.refreshPreview()
+			return m, nil
+		}
 		m.mode = modeDiscussions
 		m.previewOffset = 0
 		m.status = fmt.Sprintf("page %d · %d discussions", m.discPage, len(m.discussions))
@@ -414,22 +451,46 @@ func (m model) keyThread(key string) (tea.Model, tea.Cmd) {
 			m.refreshPreview()
 		}
 	case "g", "home":
+		if count > 0 {
+			return m.jumpToCommentPos(count), nil
+		}
 		m.threadCursor = 0
 		m.previewOffset = 0
 		m.refreshPreview()
 	case "G", "end":
+		if count > 0 {
+			return m.jumpToCommentPos(count), nil
+		}
 		m.threadCursor = max(0, total-1)
 		m.previewOffset = 0
 		m.refreshPreview()
-	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
-		idx := int(key[0] - '1')
-		if idx < total {
-			m.threadCursor = idx
-			m.previewOffset = 0
-			m.refreshPreview()
-		}
 	}
 	return m, nil
+}
+
+// jumpToCommentPos moves the cursor to the row showing comment #pos.
+// Clears any active filter so the comment is visible. If the comment isn't
+// loaded (e.g. it lives on a page we haven't fetched yet), sets a status
+// message and stays put.
+func (m model) jumpToCommentPos(pos int) model {
+	if m.currentDiscussion == nil {
+		return m
+	}
+	// Clear filter so the numbering aligns with the full list.
+	m.filter = ""
+	total := m.currentDiscussion.CountComments
+	// Page 1, newest-first: comment at origIdx has position = total - origIdx.
+	origIdx := total - pos
+	if origIdx < 0 || origIdx >= len(m.comments) {
+		lo := total - len(m.comments) + 1
+		m.status = fmt.Sprintf("comment #%d not on this page (have #%d–%d)", pos, total, lo)
+		m.refreshPreview()
+		return m
+	}
+	m.threadCursor = origIdx + 1 // row 0 is OP
+	m.previewOffset = 0
+	m.refreshPreview()
+	return m
 }
 
 func (m *model) clampPreviewOffset() {
@@ -466,6 +527,36 @@ func (m model) filteredDiscussions() []Discussion {
 		if strings.Contains(strings.ToLower(d.Name), needle) ||
 			strings.Contains(strings.ToLower(d.InsertUser.Name), needle) {
 			out = append(out, d)
+		}
+	}
+	return out
+}
+
+type commentSlot struct {
+	comment Comment
+	origIdx int // index in the original m.comments slice (needed for position numbering)
+}
+
+var htmlTagRe = regexp.MustCompile(`<[^>]*>`)
+
+func stripTags(s string) string { return htmlTagRe.ReplaceAllString(s, " ") }
+
+// filteredComments returns the comments that match the active filter, paired
+// with their original indices. With no filter active the full list is
+// returned.
+func (m model) filteredComments() []commentSlot {
+	out := make([]commentSlot, 0, len(m.comments))
+	if m.filter == "" {
+		for i, c := range m.comments {
+			out = append(out, commentSlot{c, i})
+		}
+		return out
+	}
+	needle := strings.ToLower(m.filter)
+	for i, c := range m.comments {
+		hay := strings.ToLower(c.InsertUser.Name + " " + stripTags(c.Body))
+		if strings.Contains(hay, needle) {
+			out = append(out, commentSlot{c, i})
 		}
 	}
 	return out
@@ -576,7 +667,7 @@ func (m model) footer() string {
 	case modeDiscussions:
 		hints = "j/k select · enter open · / filter · n/p page · shift-↑↓ / ctrl-f/b scroll · esc back · q quit"
 	case modeThread:
-		hints = "j/k select · shift-↑↓ / ctrl-f/b scroll preview · r reply · esc back · q quit"
+		hints = "j/k select · NG jump to #N · / search · shift-↑↓ / ctrl-f/b scroll · r reply · esc back · q quit"
 	}
 	status := m.status
 	if m.filter != "" {
@@ -731,9 +822,13 @@ func (m model) renderThreadList() string {
 	if m.currentDiscussion == nil {
 		return styleDim.Render("No thread.")
 	}
-	total := 1 + len(m.comments)
+	filtered := m.filteredComments()
+	total := 1 + len(filtered)
 	if total == 1 && m.loading {
 		return styleDim.Render("Loading thread…")
+	}
+	if total == 1 && m.filter != "" {
+		return styleDim.Render("No comments match filter (OP only).")
 	}
 	rows := m.bodyHeight()
 	start, end := viewportWindow(m.threadCursor, total, rows)
@@ -752,7 +847,6 @@ func (m model) renderThreadList() string {
 	for i := start; i < end; i++ {
 		var row string
 		if i == 0 {
-			// Opening post row
 			d := *m.currentDiscussion
 			num := styleField.Render(fmt.Sprintf("%-*s", numW, "OP"))
 			author := styleAuthor.Render(fmt.Sprintf("%-*s", authorW, truncate(d.InsertUser.Name, authorW)))
@@ -760,18 +854,18 @@ func (m model) renderThreadList() string {
 			snippet := truncate(firstLine(RenderHTML(stripDuplicateTitle(d.Body, d.Name), 240)), snippetW)
 			row = fmt.Sprintf(" %s %s %s  %s", num, author, when, snippet)
 		} else {
-			c := m.comments[i-1]
-			// Comments are fetched newest-first. Row position i=1 is the
-			// newest reply, i.e. comment #totalComments. TODO: account for
-			// page offset once comment pagination (task 1.8) lands.
-			pos := totalComments - (i - 1)
+			slot := filtered[i-1]
+			// Comments are fetched newest-first. Position = total - origIdx.
+			// TODO: account for page offset once comment pagination (task 1.8)
+			// lands.
+			pos := totalComments - slot.origIdx
 			if pos < 1 {
 				pos = 1
 			}
 			num := styleField.Render(fmt.Sprintf("%-*s", numW, fmt.Sprintf("#%d", pos)))
-			author := styleAuthor.Render(fmt.Sprintf("%-*s", authorW, truncate(c.InsertUser.Name, authorW)))
-			when := styleTime.Render(fmt.Sprintf("%-*s", timeW, truncate(humaneTime(c.DateInserted), timeW)))
-			snippet := truncate(firstLine(RenderHTML(c.Body, 240)), snippetW)
+			author := styleAuthor.Render(fmt.Sprintf("%-*s", authorW, truncate(slot.comment.InsertUser.Name, authorW)))
+			when := styleTime.Render(fmt.Sprintf("%-*s", timeW, truncate(humaneTime(slot.comment.DateInserted), timeW)))
+			snippet := truncate(firstLine(RenderHTML(slot.comment.Body, 240)), snippetW)
 			row = fmt.Sprintf(" %s %s %s  %s", num, author, when, snippet)
 		}
 		b.WriteString(renderRow(row, i == m.threadCursor, leftW))
@@ -900,12 +994,14 @@ func (m model) previewThread(width int) string {
 		b.WriteString(RenderHTML(stripDuplicateTitle(d.Body, d.Name), width))
 		return b.String()
 	}
+	filtered := m.filteredComments()
 	idx := m.threadCursor - 1
-	if idx >= len(m.comments) {
+	if idx >= len(filtered) {
 		return styleDim.Render("(out of range)")
 	}
-	c := m.comments[idx]
-	pos := m.currentDiscussion.CountComments - idx
+	slot := filtered[idx]
+	c := slot.comment
+	pos := m.currentDiscussion.CountComments - slot.origIdx
 	if pos < 1 {
 		pos = 1
 	}
