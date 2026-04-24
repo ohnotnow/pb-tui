@@ -171,7 +171,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(msg.items) == 0 {
 			m.status = "No comments yet."
 		} else {
-			m.status = fmt.Sprintf("#1-%d of %d", len(msg.items), total)
+			hi := total
+			lo := total - len(msg.items) + 1
+			if lo < 1 {
+				lo = 1
+			}
+			m.status = fmt.Sprintf("#%d–%d of %d", hi, lo, total)
 		}
 		m.refreshPreview()
 		return m, nil
@@ -733,7 +738,9 @@ func (m model) renderThreadList() string {
 	rows := m.bodyHeight()
 	start, end := viewportWindow(m.threadCursor, total, rows)
 	var b strings.Builder
-	numW := 4
+	// #NNNN leaves room for 4-digit comment counts. Discussions with 10k+
+	// replies are rare enough that overflow is acceptable.
+	numW := 5
 	authorW := 14
 	timeW := 5
 	fixed := 1 + numW + 1 + authorW + 1 + timeW + 2
@@ -741,19 +748,27 @@ func (m model) renderThreadList() string {
 	if snippetW < 10 {
 		snippetW = 10
 	}
+	totalComments := m.currentDiscussion.CountComments
 	for i := start; i < end; i++ {
 		var row string
 		if i == 0 {
 			// Opening post row
 			d := *m.currentDiscussion
-			num := styleField.Render(fmt.Sprintf("%-*s", numW, "#0"))
+			num := styleField.Render(fmt.Sprintf("%-*s", numW, "OP"))
 			author := styleAuthor.Render(fmt.Sprintf("%-*s", authorW, truncate(d.InsertUser.Name, authorW)))
 			when := styleTime.Render(fmt.Sprintf("%-*s", timeW, truncate(humaneTime(d.DateInserted), timeW)))
 			snippet := truncate(firstLine(RenderHTML(stripDuplicateTitle(d.Body, d.Name), 240)), snippetW)
 			row = fmt.Sprintf(" %s %s %s  %s", num, author, when, snippet)
 		} else {
 			c := m.comments[i-1]
-			num := styleField.Render(fmt.Sprintf("%-*s", numW, fmt.Sprintf("#%d", i)))
+			// Comments are fetched newest-first. Row position i=1 is the
+			// newest reply, i.e. comment #totalComments. TODO: account for
+			// page offset once comment pagination (task 1.8) lands.
+			pos := totalComments - (i - 1)
+			if pos < 1 {
+				pos = 1
+			}
+			num := styleField.Render(fmt.Sprintf("%-*s", numW, fmt.Sprintf("#%d", pos)))
 			author := styleAuthor.Render(fmt.Sprintf("%-*s", authorW, truncate(c.InsertUser.Name, authorW)))
 			when := styleTime.Render(fmt.Sprintf("%-*s", timeW, truncate(humaneTime(c.DateInserted), timeW)))
 			snippet := truncate(firstLine(RenderHTML(c.Body, 240)), snippetW)
@@ -890,7 +905,11 @@ func (m model) previewThread(width int) string {
 		return styleDim.Render("(out of range)")
 	}
 	c := m.comments[idx]
-	b.WriteString(styleField.Render(fmt.Sprintf("#%d ", m.threadCursor)))
+	pos := m.currentDiscussion.CountComments - idx
+	if pos < 1 {
+		pos = 1
+	}
+	b.WriteString(styleField.Render(fmt.Sprintf("#%d ", pos)))
 	b.WriteString(styleAuthor.Render(c.InsertUser.Name))
 	b.WriteString(styleDim.Render(" · " + c.DateInserted.Format("2006-01-02 15:04")))
 	if c.Score != 0 {

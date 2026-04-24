@@ -55,11 +55,14 @@ func (c *Client) Discussions(ctx context.Context, categoryID, page int) ([]Discu
 	return out, nil
 }
 
+// Comments returns comments for a discussion, newest first. Page 1 is the
+// 30 most recent comments; subsequent pages go further back in time.
 func (c *Client) Comments(ctx context.Context, discussionID, page int) ([]Comment, error) {
 	q := url.Values{
 		"discussionID": {strconv.Itoa(discussionID)},
 		"page":         {strconv.Itoa(max(page, 1))},
 		"limit":        {strconv.Itoa(defaultPerPage)},
+		"sort":         {"-dateInserted"},
 	}
 	var out []Comment
 	if err := c.getJSON(ctx, "/api/v2/comments", q, &out); err != nil {
