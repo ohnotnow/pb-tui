@@ -44,7 +44,12 @@ type model struct {
 	// thread view
 	currentDiscussion *Discussion
 	comments          []Comment
+	commentsPage      int // 1-indexed; 1 = newest 30 comments
 	threadCursor      int // 0 = OP, 1..N = comments[threadCursor-1]
+
+	// When a cross-page jump is in flight, holds the target comment position.
+	// Consumed by the next commentsMsg handler.
+	pendingJumpPos int
 
 	// right-pane preview (shared across modes)
 	previewLines  []string
@@ -85,6 +90,7 @@ type discussionsMsg struct {
 
 type commentsMsg struct {
 	items []Comment
+	page  int
 	err   error
 }
 
@@ -108,13 +114,38 @@ func loadDiscussionsCmd(c *Client, categoryID, page int) tea.Cmd {
 	}
 }
 
-func loadCommentsCmd(c *Client, discussionID int) tea.Cmd {
+func loadCommentsCmd(c *Client, discussionID, page int) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		items, err := c.Comments(ctx, discussionID, 1)
-		return commentsMsg{items, err}
+		items, err := c.Comments(ctx, discussionID, page)
+		return commentsMsg{items, page, err}
 	}
+}
+
+// totalCommentPages returns how many API pages are needed to hold `total` comments.
+func totalCommentPages(total int) int {
+	if total <= 0 {
+		return 1
+	}
+	return (total + defaultPerPage - 1) / defaultPerPage
+}
+
+// pageForPos returns the 1-indexed API page that contains comment #pos, or 0
+// if the position is out of range.
+func pageForPos(total, pos int) int {
+	if pos < 1 || pos > total {
+		return 0
+	}
+	// k = 0-indexed distance from the newest comment
+	k := total - pos
+	return k/defaultPerPage + 1
+}
+
+// origIdxForPos returns the index within its page where comment #pos lives.
+func origIdxForPos(total, pos int) int {
+	k := total - pos
+	return k % defaultPerPage
 }
 
 // ---------- Bubble Tea ----------
@@ -167,20 +198,34 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.comments = msg.items
-		m.threadCursor = 0
+		m.commentsPage = msg.page
 		total := 0
 		if m.currentDiscussion != nil {
 			total = m.currentDiscussion.CountComments
 		}
+		// Resolve any cross-page jump that triggered this load.
+		if m.pendingJumpPos > 0 {
+			idx := origIdxForPos(total, m.pendingJumpPos)
+			if idx >= 0 && idx < len(msg.items) {
+				m.threadCursor = idx + 1
+			} else {
+				m.threadCursor = 0
+			}
+			m.pendingJumpPos = 0
+		} else {
+			m.threadCursor = 0
+		}
+		m.previewOffset = 0
 		if len(msg.items) == 0 {
 			m.status = "No comments yet."
 		} else {
-			hi := total
-			lo := total - len(msg.items) + 1
+			hi := total - (msg.page-1)*defaultPerPage
+			lo := hi - len(msg.items) + 1
 			if lo < 1 {
 				lo = 1
 			}
-			m.status = fmt.Sprintf("#%d–%d of %d", hi, lo, total)
+			m.status = fmt.Sprintf("#%d–%d of %d · page %d/%d",
+				hi, lo, total, msg.page, totalCommentPages(total))
 		}
 		m.refreshPreview()
 		return m, nil
@@ -401,13 +446,14 @@ func (m model) keyDiscussions(key string) (tea.Model, tea.Cmd) {
 		d := items[m.discCursor]
 		m.currentDiscussion = &d
 		m.comments = nil
+		m.commentsPage = 1
 		m.threadCursor = 0
 		m.previewOffset = 0
 		m.filter = ""
 		m.mode = modeThread
 		m.loading = true
 		m.status = "Loading thread…"
-		return m, loadCommentsCmd(m.client, d.DiscussionID)
+		return m, loadCommentsCmd(m.client, d.DiscussionID, 1)
 	}
 	return m, nil
 }
@@ -452,45 +498,76 @@ func (m model) keyThread(key string) (tea.Model, tea.Cmd) {
 		}
 	case "g", "home":
 		if count > 0 {
-			return m.jumpToCommentPos(count), nil
+			return m.jumpToCommentPos(count)
 		}
 		m.threadCursor = 0
 		m.previewOffset = 0
 		m.refreshPreview()
 	case "G", "end":
 		if count > 0 {
-			return m.jumpToCommentPos(count), nil
+			return m.jumpToCommentPos(count)
 		}
 		m.threadCursor = max(0, total-1)
 		m.previewOffset = 0
 		m.refreshPreview()
+	case "N":
+		// Older page.
+		if m.currentDiscussion == nil {
+			return m, nil
+		}
+		pages := totalCommentPages(m.currentDiscussion.CountComments)
+		if m.commentsPage >= pages {
+			m.status = "Already on the oldest page."
+			return m, nil
+		}
+		m.loading = true
+		m.status = "Loading older comments…"
+		return m, loadCommentsCmd(m.client, m.currentDiscussion.DiscussionID, m.commentsPage+1)
+	case "P":
+		if m.currentDiscussion == nil {
+			return m, nil
+		}
+		if m.commentsPage <= 1 {
+			m.status = "Already on the newest page."
+			return m, nil
+		}
+		m.loading = true
+		m.status = "Loading newer comments…"
+		return m, loadCommentsCmd(m.client, m.currentDiscussion.DiscussionID, m.commentsPage-1)
 	}
 	return m, nil
 }
 
-// jumpToCommentPos moves the cursor to the row showing comment #pos.
-// Clears any active filter so the comment is visible. If the comment isn't
-// loaded (e.g. it lives on a page we haven't fetched yet), sets a status
-// message and stays put.
-func (m model) jumpToCommentPos(pos int) model {
-	if m.currentDiscussion == nil {
-		return m
+// jumpToCommentPos moves the cursor to the row showing comment #pos. Clears
+// any active filter so the comment is visible. If the comment lives on a
+// different page, dispatches a load; the commentsMsg handler finishes the jump
+// once the page arrives.
+func (m model) jumpToCommentPos(pos int) (model, tea.Cmd) {
+	if m.currentDiscussion == nil || pos < 1 {
+		return m, nil
 	}
-	// Clear filter so the numbering aligns with the full list.
 	m.filter = ""
 	total := m.currentDiscussion.CountComments
-	// Page 1, newest-first: comment at origIdx has position = total - origIdx.
-	origIdx := total - pos
-	if origIdx < 0 || origIdx >= len(m.comments) {
-		lo := total - len(m.comments) + 1
-		m.status = fmt.Sprintf("comment #%d not on this page (have #%d–%d)", pos, total, lo)
+	if pos > total {
+		m.status = fmt.Sprintf("#%d out of range (thread has %d comments)", pos, total)
 		m.refreshPreview()
-		return m
+		return m, nil
 	}
-	m.threadCursor = origIdx + 1 // row 0 is OP
-	m.previewOffset = 0
-	m.refreshPreview()
-	return m
+	targetPage := pageForPos(total, pos)
+	if targetPage == m.commentsPage {
+		idx := origIdxForPos(total, pos)
+		if idx < len(m.comments) {
+			m.threadCursor = idx + 1
+			m.previewOffset = 0
+			m.refreshPreview()
+		}
+		return m, nil
+	}
+	// Need to fetch the page first.
+	m.pendingJumpPos = pos
+	m.loading = true
+	m.status = fmt.Sprintf("Fetching page %d to reach #%d…", targetPage, pos)
+	return m, loadCommentsCmd(m.client, m.currentDiscussion.DiscussionID, targetPage)
 }
 
 func (m *model) clampPreviewOffset() {
@@ -667,7 +744,7 @@ func (m model) footer() string {
 	case modeDiscussions:
 		hints = "j/k select · enter open · / filter · n/p page · shift-↑↓ / ctrl-f/b scroll · esc back · q quit"
 	case modeThread:
-		hints = "j/k select · NG jump to #N · / search · shift-↑↓ / ctrl-f/b scroll · r reply · esc back · q quit"
+		hints = "j/k select · NG jump · / search · N/P older/newer · shift-↑↓ / ctrl-f/b scroll · r reply · esc back · q quit"
 	}
 	status := m.status
 	if m.filter != "" {
@@ -855,10 +932,10 @@ func (m model) renderThreadList() string {
 			row = fmt.Sprintf(" %s %s %s  %s", num, author, when, snippet)
 		} else {
 			slot := filtered[i-1]
-			// Comments are fetched newest-first. Position = total - origIdx.
-			// TODO: account for page offset once comment pagination (task 1.8)
-			// lands.
-			pos := totalComments - slot.origIdx
+			// Comments are fetched newest-first. On page P, origIdx i has
+			// position = total - (P-1)*perPage - i.
+			pageOffset := (m.commentsPage - 1) * defaultPerPage
+			pos := totalComments - pageOffset - slot.origIdx
 			if pos < 1 {
 				pos = 1
 			}
@@ -1001,7 +1078,8 @@ func (m model) previewThread(width int) string {
 	}
 	slot := filtered[idx]
 	c := slot.comment
-	pos := m.currentDiscussion.CountComments - slot.origIdx
+	pageOffset := (m.commentsPage - 1) * defaultPerPage
+	pos := m.currentDiscussion.CountComments - pageOffset - slot.origIdx
 	if pos < 1 {
 		pos = 1
 	}

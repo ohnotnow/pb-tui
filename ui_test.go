@@ -203,31 +203,76 @@ func TestJumpToCommentPosResolvesOnPage(t *testing.T) {
 		mode:              modeThread,
 		currentDiscussion: &d,
 		comments:          comments,
+		commentsPage:      1,
 	}
-	m2 := m.jumpToCommentPos(491)
+	m2, cmd := m.jumpToCommentPos(491)
+	if cmd != nil {
+		t.Error("expected no command (same page)")
+	}
 	if m2.threadCursor != 1 {
 		t.Errorf("expected threadCursor=1 for #491, got %d", m2.threadCursor)
 	}
-	m3 := m.jumpToCommentPos(462)
+	m3, _ := m.jumpToCommentPos(462)
 	if m3.threadCursor != 30 {
 		t.Errorf("expected threadCursor=30 for #462, got %d", m3.threadCursor)
 	}
 }
 
-func TestJumpToCommentPosOffPage(t *testing.T) {
-	d := Discussion{CountComments: 491}
-	comments := make([]Comment, 30)
+func TestJumpToCommentPosCrossPage(t *testing.T) {
+	// #123 on a 491-comment thread lives on page 13 (total-123=368; 368/30=12).
+	// Since we're on page 1, jumpToCommentPos should return a command and
+	// stash pendingJumpPos.
+	d := Discussion{CountComments: 491, DiscussionID: 7}
 	m := model{
 		mode:              modeThread,
 		currentDiscussion: &d,
-		comments:          comments,
+		comments:          make([]Comment, 30),
+		commentsPage:      1,
+		client:            NewClient(),
 	}
-	m2 := m.jumpToCommentPos(123)
-	if m2.threadCursor != 0 {
-		t.Errorf("expected threadCursor untouched when off-page, got %d", m2.threadCursor)
+	m2, cmd := m.jumpToCommentPos(123)
+	if cmd == nil {
+		t.Error("expected a load command for cross-page jump")
 	}
-	if !strings.Contains(m2.status, "not on this page") {
-		t.Errorf("expected helpful status, got %q", m2.status)
+	if m2.pendingJumpPos != 123 {
+		t.Errorf("expected pendingJumpPos=123, got %d", m2.pendingJumpPos)
+	}
+}
+
+func TestJumpToCommentPosOutOfRange(t *testing.T) {
+	d := Discussion{CountComments: 491}
+	m := model{
+		mode:              modeThread,
+		currentDiscussion: &d,
+		comments:          make([]Comment, 30),
+		commentsPage:      1,
+	}
+	m2, cmd := m.jumpToCommentPos(9999)
+	if cmd != nil {
+		t.Error("expected no command for out-of-range")
+	}
+	if !strings.Contains(m2.status, "out of range") {
+		t.Errorf("expected out-of-range status, got %q", m2.status)
+	}
+}
+
+func TestPageForPos(t *testing.T) {
+	// 491 total; perPage=30. Position 491 → page 1. Position 462 → page 1.
+	// Position 461 → page 2. Position 1 → page 17.
+	cases := map[int]int{491: 1, 462: 1, 461: 2, 432: 2, 431: 3, 1: 17, 0: 0, 492: 0}
+	for pos, want := range cases {
+		if got := pageForPos(491, pos); got != want {
+			t.Errorf("pageForPos(491,%d) = %d, want %d", pos, got, want)
+		}
+	}
+}
+
+func TestTotalCommentPages(t *testing.T) {
+	cases := map[int]int{0: 1, 1: 1, 30: 1, 31: 2, 60: 2, 61: 3, 491: 17}
+	for total, want := range cases {
+		if got := totalCommentPages(total); got != want {
+			t.Errorf("totalCommentPages(%d) = %d, want %d", total, got, want)
+		}
 	}
 }
 
@@ -238,9 +283,9 @@ func TestCountPrefixConsumedByG(t *testing.T) {
 		mode:              modeThread,
 		currentDiscussion: &d,
 		comments:          comments,
+		commentsPage:      1,
 		pendingCount:      "491",
 	}
-	// Press 'G' with a count of 491 → should jump and clear pendingCount.
 	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}}
 	next, _ := m.handleKey(msg)
 	m2 := next.(model)
