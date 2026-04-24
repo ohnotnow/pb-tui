@@ -1,0 +1,44 @@
+[
+    {
+        "categoryID": 1,
+        "name": "General",
+        "description": "General discussions",
+        "parentCategoryID": null,
+        "customPermissions": false,
+        "isArchived": false,
+        "urlcode": "general",
+        "url": "https://vf.politicalbetting.com/categories/general",
+        "displayAs": "discussions",
+        "iconUrl": null,
+        "dateInserted": "2013-03-21T20:08:03+00:00",
+        "dateUpdated": "2013-03-21T20:08:03+00:00",
+        "bannerUrl": null,
+        "countCategories": 0,
+        "countDiscussions": 13106,
+        "countComments": 5460093,
+        "countAllDiscussions": 13106,
+        "countAllComments": 5460093,
+        "countFollowers": 0,
+        "followed": false,
+        "breadcrumbs": [
+            {
+                "name": "Home",
+                "url": "https://vf.politicalbetting.com/"
+            },
+            {
+                "name": "General",
+                "url": "https://vf.politicalbetting.com/categories/general",
+                "recordID": 1
+            }
+        ],
+        "featured": false,
+        "allowedDiscussionTypes": [
+            "discussion",
+            "question"
+        ],
+        "insertUserID": 1,
+        "updateUserID": 1,
+        "depth": 1,
+        "sort": 2
+    }
+]

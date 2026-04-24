@@ -1,0 +1,7 @@
+/pb-tui
+/pb-golang
+*.exe
+.env
+/tests/fixtures/*.local.*
+.ait
+IDEA.md
